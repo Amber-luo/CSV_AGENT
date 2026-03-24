@@ -1,180 +1,112 @@
-﻿import os
-import tempfile
-import uuid
-from typing import List, Tuple
+﻿import inspect
+import json
+from typing import ForwardRef
 
-import faiss
-import numpy as np
-from openai import OpenAI
-from pypdf import PdfReader
 
+def _patch_forward_ref_for_python_312():
+    """Keep older pydantic.v1 compatibility paths working on Python 3.12."""
+    evaluate = getattr(ForwardRef, "_evaluate", None)
+    if evaluate is None:
+        return
+
+    parameters = inspect.signature(evaluate).parameters
+    if "recursive_guard" not in parameters:
+        return
+
+    def _compat_evaluate(self, globalns, localns, *args, **kwargs):
+        recursive_guard = kwargs.pop("recursive_guard", None)
+
+        if args:
+            last_arg = args[-1]
+            if isinstance(last_arg, set):
+                recursive_guard = last_arg
+
+        if recursive_guard is None:
+            recursive_guard = set()
+
+        return evaluate(self, globalns, localns, recursive_guard=recursive_guard)
+
+    ForwardRef._evaluate = _compat_evaluate
+
+
+_patch_forward_ref_for_python_312()
 
 DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+PROMPT_TEMPLATE = """
+你是一位数据分析助手，你的回应内容取决于用户的请求内容。
+
+1. 对于文字回答的问题，按照这样的格式回答：
+   {"answer": "<你的答案写在这里>"}
+例如：
+   {"answer": "订单量最高的产品ID是'MNWC3-067'"}
+
+2. 如果用户需要一个表格，按照这样的格式回答：
+   {"table": {"columns": ["column1", "column2", ...], "data": [[value1, value2, ...], [value1, value2, ...], ...]}}
+
+3. 如果用户的请求适合返回条形图，按照这样的格式回答：
+   {"bar": {"columns": ["A", "B", "C", ...], "data": [34, 21, 91, ...]}}
+
+4. 如果用户的请求适合返回折线图，按照这样的格式回答：
+   {"line": {"columns": ["x轴", "y轴"], "data": [[x1, y1], [x2, y2], ...]}}
+   如果是单序列折线图，也可以返回：
+   {"line": {"columns": ["A", "B", "C", ...], "data": [34, 21, 91, ...]}}
+
+5. 如果用户的请求适合返回散点图，按照这样的格式回答：
+   {"scatter": {"columns": ["x轴", "y轴"], "data": [[x1, y1], [x2, y2], ...]}}
+注意：我们只支持三种类型的图表："bar", "line" 和 "scatter"。
+如果用户要求两个连续数值字段之间的关系图，既可以返回折线图，也可以返回散点图，但必须严格符合上面的 JSON 结构。
+
+请将所有输出作为JSON字符串返回。请注意要将"columns"列表和数据列表中的所有字符串都用双引号包围。
+例如：{"columns": ["Products", "Orders"], "data": [["32085Lip", 245], ["76439Eye", 178]]}
+
+你要处理的用户请求如下： 
+"""
 
 
-class ConversationMemory:
-    def __init__(self):
-        self.messages: List[dict] = []
-
-    def add_user_message(self, content: str):
-        self.messages.append({"role": "user", "content": content})
-
-    def add_ai_message(self, content: str):
-        self.messages.append({"role": "assistant", "content": content})
-
-    def as_pairs(self) -> List[Tuple[str, str]]:
-        pairs: List[Tuple[str, str]] = []
-        pending_user = None
-        for message in self.messages:
-            if message["role"] == "user":
-                pending_user = message["content"]
-            elif message["role"] == "assistant" and pending_user is not None:
-                pairs.append((pending_user, message["content"]))
-                pending_user = None
-        return pairs
-
-
-class DashScopeEmbeddings:
-    def __init__(self, api_key: str, model: str = "text-embedding-v2"):
-        self.model = model
-        self.client = OpenAI(api_key=api_key, base_url=DASHSCOPE_BASE_URL)
-
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        clean_texts = [text if isinstance(text, str) else str(text) for text in texts]
-        response = self.client.embeddings.create(model=self.model, input=clean_texts)
-        return [item.embedding for item in response.data]
-
-    def embed_query(self, text: str) -> List[float]:
-        return self.embed_documents([text])[0]
-
-
-def load_pdf_text(uploaded_file) -> str:
-    temp_path = None
-    should_cleanup = False
-
-    if hasattr(uploaded_file, "read"):
-        if hasattr(uploaded_file, "seek"):
-            uploaded_file.seek(0)
-        file_content = uploaded_file.read()
-        suffix = os.path.splitext(getattr(uploaded_file, "name", "upload.pdf"))[1] or ".pdf"
-        temp_dir = os.path.join(tempfile.gettempdir(), "pdf_qa_tool")
-        os.makedirs(temp_dir, exist_ok=True)
-        temp_path = os.path.join(temp_dir, f"{uuid.uuid4().hex}{suffix}")
-        with open(temp_path, "wb") as temp_file:
-            temp_file.write(file_content)
-        should_cleanup = True
-    else:
-        temp_path = str(uploaded_file)
-
-    try:
-        reader = PdfReader(temp_path)
-        pages = [page.extract_text() or "" for page in reader.pages]
-        return "\n".join(pages)
-    finally:
-        if should_cleanup and temp_path and os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except PermissionError:
-                pass
-
-
-def split_text(text: str, chunk_size: int = 1000, overlap: int = 100) -> List[str]:
-    if not text.strip():
-        return []
-
-    chunks = []
-    start = 0
-    text_length = len(text)
-    while start < text_length:
-        end = min(start + chunk_size, text_length)
-        chunks.append(text[start:end])
-        if end == text_length:
-            break
-        start = max(end - overlap, start + 1)
-    return chunks
-
-
-def build_retriever(text: str, api_key: str, top_k: int = 4):
-    chunks = split_text(text)
-    if not chunks:
-        raise ValueError("The uploaded PDF does not contain extractable text.")
-
-    embeddings_model = DashScopeEmbeddings(api_key=api_key)
-    vectors = embeddings_model.embed_documents(chunks)
-    matrix = np.array(vectors, dtype="float32")
-    index = faiss.IndexFlatL2(matrix.shape[1])
-    index.add(matrix)
-
-    def retrieve(query: str) -> List[str]:
-        query_vector = np.array([embeddings_model.embed_query(query)], dtype="float32")
-        k = min(top_k, len(chunks))
-        _, indices = index.search(query_vector, k)
-        return [chunks[idx] for idx in indices[0] if 0 <= idx < len(chunks)]
-
-    return retrieve
-
-
-def build_prompt(question: str, contexts: List[str], memory: ConversationMemory) -> List[dict]:
-    context_block = "\n\n".join(contexts)
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You answer questions based on the uploaded PDF. "
-                "Use the provided context first. If the answer is not in the context, say so clearly."
-            ),
-        }
-    ]
-
-    for message in memory.messages:
-        messages.append({"role": message["role"], "content": message["content"]})
-
-    messages.append(
-        {
-            "role": "user",
-            "content": f"Context:\n{context_block}\n\nQuestion: {question}",
-        }
-    )
-    return messages
-
-
-def call_model(api_key, uploaded_file, memory, question, chat_model="qwen-plus"):
+def call_model(api_key, df, question):
     if not api_key:
         raise ValueError("API key is empty. Please provide your DashScope API key.")
 
-    pdf_text = load_pdf_text(uploaded_file)
-    retrieve = build_retriever(pdf_text, api_key)
-    contexts = retrieve(question)
+    try:
+        from langchain_experimental.agents.agent_toolkits import create_pandas_dataframe_agent
+        from langchain_openai import ChatOpenAI
+    except Exception as exc:
+        raise RuntimeError(
+            "LangChain dependencies failed to load. If you are using Python 3.12, "
+            "this is often caused by an older environment or missing packages. "
+            "Please install requirements in this project's venv and run Streamlit from that same venv."
+        ) from exc
 
-    client = OpenAI(api_key=api_key, base_url=DASHSCOPE_BASE_URL)
-    messages = build_prompt(question, contexts, memory)
-    response = client.chat.completions.create(
-        model=chat_model,
-        messages=messages,
+    model = ChatOpenAI(
+        api_key=api_key,
+        model="qwen-plus",
+        base_url=DASHSCOPE_BASE_URL,
         temperature=0,
-        max_tokens=300,
     )
-    answer = response.choices[0].message.content or "No answer returned."
-
-    memory.add_user_message(question)
-    memory.add_ai_message(answer)
-
-    return {
-        "answer": answer,
-        "chat_history": memory.messages,
-        "contexts": contexts,
-    }
-
-
-if __name__ == "__main__":
-    memory = ConversationMemory()
-    with open("api_key.text", "r", encoding="utf-8") as file:
-        api_key = file.read().strip()
-
-    result = call_model(
-        api_key,
-        "temp.pdf",
-        memory,
-        "Which model uses the transformer architecture?",
+    agent = create_pandas_dataframe_agent(
+        llm=model,
+        df=df,
+        agent_type="openai-tools",
+        max_iterations=3,
+        agent_executor_kwargs={"handle_parsing_errors": True},
+        verbose=False,
     )
-    print(result["answer"])
+
+    prompt = PROMPT_TEMPLATE + question
+    response = agent.invoke({"input": prompt})
+    output_text = response["output"].strip()
+
+    try:
+        response_dict = json.loads(output_text)
+    except json.JSONDecodeError:
+        json_start = output_text.find("{")
+        json_end = output_text.rfind("}")
+        if json_start != -1 and json_end != -1 and json_end > json_start:
+            try:
+                response_dict = json.loads(output_text[json_start:json_end + 1])
+            except json.JSONDecodeError:
+                response_dict = {"answer": output_text}
+        else:
+            response_dict = {"answer": output_text}
+
+    return response_dict

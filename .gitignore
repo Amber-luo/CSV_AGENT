@@ -1,4 +1,5 @@
 ﻿venv/
+venv_csv/
 __pycache__/
 *.pyc
 api_key.text
